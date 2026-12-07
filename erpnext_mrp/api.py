@@ -1,7 +1,7 @@
 import json
 
 import frappe
-from frappe.config import get_modules_from_all_apps_for_user
+from frappe.utils.modules import get_modules_from_all_apps_for_user
 
 from erpnext_mrp.mrp.doctype.mrp_settings.mrp_settings import get_excluded_warehouses
 

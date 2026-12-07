@@ -3,7 +3,7 @@ from contextlib import ExitStack
 from unittest.mock import patch
 
 import frappe
-from frappe.tests.utils import FrappeTestCase
+from erpnext.tests.utils import ERPNextTestSuite
 
 from erpnext_mrp.api import get_current_stock_levels
 
@@ -23,7 +23,7 @@ def _mock_bin_query(**kwargs):
 	return stack, mock_sql
 
 
-class TestGetCurrentStockLevels(FrappeTestCase):
+class TestGetCurrentStockLevels(ERPNextTestSuite):
 	def test_returns_summed_qty_for_known_items(self):
 		rows = _bin_rows(("ITEM-A", 15.0), ("ITEM-B", 20.0))
 		stack, _ = _mock_bin_query(return_value=rows)

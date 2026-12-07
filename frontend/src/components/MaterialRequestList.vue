@@ -573,7 +573,6 @@ import {
   Checkbox,
   call,
   toast,
-  createListResource,
   createResource,
   createDocumentResource,
 } from 'frappe-ui'
@@ -601,8 +600,10 @@ const mrpStatus = ref('idle') // 'idle' | 'running' | 'failed'
 const mrpErrors = ref([])
 const settingsChanged = ref(false)
 let mrpStatusPollTimer = null
-let lastKnownMrpRun = null
+// undefined until the first status call returns, null when MRP has never run
+const lastMrpRun = ref(undefined)
 // Set while a triggered run has not started yet, so the previous run's status is ignored
+let isAwaitingRun = false
 let awaitingRunAfter = null
 const showBreakdownDialog = ref(false)
 const breakdownStack = ref([])
@@ -904,7 +905,7 @@ const scrollX = ref(2500)
 const loadingRef = ref(true)
 
 function applyMrpStatus(status) {
-  lastKnownMrpRun = status.last_run
+  lastMrpRun.value = status.last_run
   mrpStatus.value = status.status
   settingsChanged.value = Boolean(status.settings_changed)
   mrpErrors.value = status.errors ?? []
@@ -921,15 +922,14 @@ function startMrpStatusPolling() {
     const status = await call(
       'erpnext_mrp.mrp.tasks.mrp_run.get_mrp_run_status',
     )
-    if (awaitingRunAfter !== null && status.last_run === awaitingRunAfter) {
+    if (isAwaitingRun && status.last_run === awaitingRunAfter) {
       return
     }
-    awaitingRunAfter = null
+    isAwaitingRun = false
     applyMrpStatus(status)
     if (status.status !== 'running') {
       currentStockLevels.value = {}
       executeAsyncQuery()
-      last_mrp_run.reload()
     }
   }, 5000)
 }
@@ -952,7 +952,6 @@ const mrpRunCompleteHandler = () => {
   currentStockLevels.value = {}
   toast.success('MRP data refreshed')
   executeAsyncQuery()
-  last_mrp_run.reload()
   mrp_settings.reload()
   call('erpnext_mrp.mrp.tasks.mrp_run.get_mrp_run_status').then(applyMrpStatus)
 }
@@ -1040,24 +1039,12 @@ const defaultTimeUnit = computed(
   () => mrp_settings.doc?.default_time_unit || 'Days',
 )
 
-const last_mrp_run = createListResource({
-  doctype: 'Scheduled Job Log',
-  fields: ['creation'],
-  filters: {
-    scheduled_job_type: 'mrp_run.mrp_run',
-  },
-  orderBy: 'creation desc',
-  pageLength: 1,
-  auto: true,
-})
-
 const lastMrpRunTime = computed(() => {
   if (mrpStatus.value === 'running') return 'MRP Running…'
   if (mrpStatus.value === 'failed') return 'Last MRP Run: Failed'
-  if (last_mrp_run.list.loading) return 'Loading...'
-  if (!last_mrp_run.data || last_mrp_run.data.length === 0)
-    return 'MRP has not run yet.'
-  const d = new Date(last_mrp_run.data[0].creation)
+  if (lastMrpRun.value === undefined) return 'Loading...'
+  if (!lastMrpRun.value) return 'MRP has not run yet.'
+  const d = new Date(lastMrpRun.value)
   return `Last MRP Run: ${d.toLocaleString()}`
 })
 
@@ -1245,8 +1232,8 @@ function getWeekKeys() {
   let targetDate
   if (targetDateStr) {
     targetDate = new Date(targetDateStr)
-  } else if (last_mrp_run.data && last_mrp_run.data.length > 0) {
-    targetDate = new Date(last_mrp_run.data[0].creation)
+  } else if (lastMrpRun.value) {
+    targetDate = new Date(lastMrpRun.value)
   } else {
     targetDate = new Date()
   }
@@ -2238,7 +2225,8 @@ function clearFilters() {
 
 function rerunMrp() {
   call('erpnext_mrp.mrp.tasks.mrp_run.trigger_mrp_run').then(() => {
-    awaitingRunAfter = lastKnownMrpRun
+    awaitingRunAfter = lastMrpRun.value
+    isAwaitingRun = true
     mrpStatus.value = 'running'
     mrpErrors.value = []
     startMrpStatusPolling()
