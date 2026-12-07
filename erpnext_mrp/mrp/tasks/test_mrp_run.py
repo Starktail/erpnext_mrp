@@ -7,13 +7,16 @@ import frappe
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
 from frappe.tests.utils import FrappeTestCase
-from frappe.utils import add_days, add_to_date
+from frappe.utils import add_days, add_to_date, now_datetime
 
+from erpnext_mrp.api import get_current_stock_levels
 from erpnext_mrp.mrp.tasks import mrp_run as mrp_run_module
 from erpnext_mrp.mrp.tasks.mrp_run import (
 	_NO_REORDER_SENTINEL,
 	create_mrp_item_entries,
 	get_forecast_coverage_status,
+	get_inbound_supply,
+	get_mrp_run_status,
 	process_mrp_item_entries,
 )
 
@@ -799,6 +802,63 @@ class TestMRPRun(FrappeTestCase):
 		# Expect a Suggested Orders Value Payable
 		# We used a Payment Terms Template with 0 days, so payable amount should fall in the same period
 		self.assertEqual(mrp_entry.suggested_orders_value_payable, 20)
+
+	def test_fallback_valuation_rate_is_quantity_weighted(self, mock_date):
+		"""
+		Without an Item Price, the suggested orders value falls back to the stock valuation rate.
+		That fallback must be weighted by the quantity in each warehouse.
+		"""
+		test_start_day = datetime.date(2025, 11, 4)
+		mock_date.today.return_value = test_start_day
+
+		mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
+		mrp_settings.item_condition = "doc.item_code == 'SRZ11111'"
+		mrp_settings.save()
+
+		item = frappe.get_doc("Item", "SRZ11111")
+		item.lead_time_days = 0
+		item.additional_shipping_days = 0
+		item.item_defaults = []
+		item.uoms = []
+		row = item.append("item_defaults")
+		row.company = "_Test Company"
+		row.default_warehouse = "_Test Warehouse - _TC"
+		item.save()
+
+		# Bulk stock at the real price, plus one prototype sample at a wildly higher rate.
+		make_stock_entry(
+			item_code="SRZ11111",
+			posting_date=add_days(test_start_day, -1),
+			qty=151,
+			to_warehouse="_Test Warehouse - _TC",
+			rate=20.92,
+			purpose="Material Receipt",
+		)
+		make_stock_entry(
+			item_code="SRZ11111",
+			posting_date=add_days(test_start_day, -1),
+			qty=1,
+			to_warehouse="_Test Warehouse 1 - _TC",
+			rate=671.03,
+			purpose="Material Receipt",
+		)
+
+		# Demand of 252 against 152 on hand leaves a shortage of 100.
+		so_date = add_to_date(test_start_day, days=21)
+		create_sales_order(
+			item_code="SRZ11111", qty=252, delivery_date=so_date, transaction_date=test_start_day
+		)
+
+		# No Item Price exists (setUp clears them), so the valuation fallback is used.
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		mrp_entry = get_mrp_entry_by_item_week("SRZ11111", so_date)
+		self.assertEqual(mrp_entry.suggested_orders, 100)
+
+		# Quantity weighted: (151 * 20.92 + 1 * 671.03) / 152 = 25.1970...
+		expected_rate = (151 * 20.92 + 1 * 671.03) / 152
+		self.assertAlmostEqual(mrp_entry.suggested_orders_value, 100 * expected_rate, places=2)
 
 	def test_process_mrp_item_entry_has_correct_suggested_orders_value_payable_14_days(self, mock_date):
 		"""
@@ -2117,6 +2177,11 @@ def create_sales_order(
 	return so
 
 
+def _week_key(day: datetime.date) -> str:
+	year, week, _weekday = day.isocalendar()
+	return f"{year}-W{week:02d}"
+
+
 def create_purchase_order(
 	item_code: str, qty: int, delivery_date: datetime.datetime, transaction_date: datetime.datetime
 ):
@@ -2429,6 +2494,8 @@ class TestScheduledReceiptsPayableWithActualPODates(FrappeTestCase):
 	def tearDown(self):
 		mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
 		mrp_settings.po_item_delivery_date_field = ""
+		mrp_settings.po_item_shipment_date_field = ""
+		mrp_settings.po_item_arrival_date_field = ""
 		mrp_settings.assume_remaining_qty = 0
 		mrp_settings.save()
 		super().tearDown()
@@ -2436,11 +2503,18 @@ class TestScheduledReceiptsPayableWithActualPODates(FrappeTestCase):
 	def _make_supplier(self, payment_terms_template: str) -> None:
 		frappe.db.set_value("Supplier", self.SUPPLIER_NAME, "payment_terms", payment_terms_template)
 
+	def _set_payment_anchor_fields(self, shipment: str = "", arrival: str = "") -> None:
+		mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
+		mrp_settings.po_item_shipment_date_field = shipment
+		mrp_settings.po_item_arrival_date_field = arrival
+		mrp_settings.save()
+
 	def _make_po(
 		self,
 		transaction_date: datetime.date,
 		schedule_date: datetime.date,
 		custom_expected_arrival_date: datetime.date | None,
+		expected_delivery_date: datetime.date | None = None,
 		qty: int = 10,
 		rate: float = 100.0,
 	):
@@ -2459,6 +2533,7 @@ class TestScheduledReceiptsPayableWithActualPODates(FrappeTestCase):
 				"qty": qty,
 				"rate": rate,
 				"custom_expected_arrival_date": custom_expected_arrival_date,
+				"expected_delivery_date": expected_delivery_date,
 			},
 		)
 		po.insert(ignore_permissions=True)
@@ -2593,6 +2668,129 @@ class TestScheduledReceiptsPayableWithActualPODates(FrappeTestCase):
 		)
 		self.assertEqual(w1_entry.scheduled_receipts_value_payable or 0, 0)
 
+	def test_shipment_date_term_uses_configured_field_on_delayed_po(self, mock_date):
+		"""
+		A delayed order keeps its original schedule_date and tracks the new date on
+		expected_delivery_date. With that field configured as the shipment date anchor,
+		the instalment must follow the delay.
+
+		PO schedule_date = W1 (overdue), expected_delivery_date = W4, term = "Shipment date" + 0 days.
+		Expected: payable lands in W4, not W1.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+
+		w1 = test_start
+		w4 = test_start + datetime.timedelta(weeks=3)
+
+		self._set_payment_anchor_fields(shipment="expected_delivery_date | Expected Delivery Date")
+		self._make_supplier("_Test Payment Term based on Shipment Date")
+		self._make_po(
+			transaction_date=w1,
+			schedule_date=w1,
+			custom_expected_arrival_date=None,
+			expected_delivery_date=w4,
+		)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		w1_entry = get_mrp_entry_by_item_week(self.ITEM_CODE, w1)
+		w4_entry = get_mrp_entry_by_item_week(self.ITEM_CODE, w4)
+
+		self.assertGreater(
+			w4_entry.scheduled_receipts_value_payable or 0,
+			0,
+			"Payable must follow the configured shipment date field (W4)",
+		)
+		self.assertEqual(
+			w1_entry.scheduled_receipts_value_payable or 0,
+			0,
+			"Payable must not stay on the original schedule_date week (W1)",
+		)
+
+	def test_configured_shipment_field_empty_falls_back_to_schedule_date(self, mock_date):
+		"""
+		The configured shipment date field is optional and blank on most existing PO lines.
+		Those lines must keep using schedule_date instead of collapsing to the order date.
+
+		PO transaction_date = W1, schedule_date = W3, expected_delivery_date empty.
+		Expected: payable stays in W3.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+
+		w1 = test_start
+		w3 = test_start + datetime.timedelta(weeks=2)
+
+		self._set_payment_anchor_fields(shipment="expected_delivery_date | Expected Delivery Date")
+		self._make_supplier("_Test Payment Term based on Shipment Date")
+		self._make_po(
+			transaction_date=w1,
+			schedule_date=w3,
+			custom_expected_arrival_date=None,
+			expected_delivery_date=None,
+		)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		w1_entry = get_mrp_entry_by_item_week(self.ITEM_CODE, w1)
+		w3_entry = get_mrp_entry_by_item_week(self.ITEM_CODE, w3)
+
+		self.assertGreater(
+			w3_entry.scheduled_receipts_value_payable or 0,
+			0,
+			"An empty shipment date field must fall back to schedule_date (W3)",
+		)
+		self.assertEqual(
+			w1_entry.scheduled_receipts_value_payable or 0,
+			0,
+			"An empty shipment date field must not push the payable onto the order date (W1)",
+		)
+
+	def test_arrival_date_term_uses_configured_field(self, mock_date):
+		"""
+		The arrival date anchor is configurable too. With custom_expected_arrival_date empty,
+		the term must still resolve through the configured field rather than falling back
+		to the shipment date.
+
+		PO schedule_date = W3, expected_delivery_date = W5, term = "Arrival date" + 0 days.
+		Expected: payable lands in W5, not the shipment week W3.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+
+		w1 = test_start
+		w3 = test_start + datetime.timedelta(weeks=2)
+		w5 = test_start + datetime.timedelta(weeks=4)
+
+		self._set_payment_anchor_fields(arrival="expected_delivery_date | Expected Delivery Date")
+		self._make_supplier("_Test Payment Term based on Arrival Date")
+		self._make_po(
+			transaction_date=w1,
+			schedule_date=w3,
+			custom_expected_arrival_date=None,
+			expected_delivery_date=w5,
+		)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		w3_entry = get_mrp_entry_by_item_week(self.ITEM_CODE, w3)
+		w5_entry = get_mrp_entry_by_item_week(self.ITEM_CODE, w5)
+
+		self.assertGreater(
+			w5_entry.scheduled_receipts_value_payable or 0,
+			0,
+			"Payable must follow the configured arrival date field (W5)",
+		)
+		self.assertEqual(
+			w3_entry.scheduled_receipts_value_payable or 0,
+			0,
+			"Payable must not fall back to the shipment week (W3) when the arrival field is set",
+		)
+
 
 def _ensure_payment_terms_for_actual_dates():
 	from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_term
@@ -2689,6 +2887,32 @@ class TestMRPFinaliseGuard(FrappeTestCase):
 			{"name": "job1", "job_name": self.JOB_NAME, "status": status, "creation": creation}
 		)
 
+	def _start_run(self, when):
+		# Frappe marks a running job's log "Start" with db_set, bypassing the Select options
+		log = frappe.get_doc(
+			{"doctype": "Scheduled Job Log", "scheduled_job_type": "mrp_run.mrp_run", "status": "Scheduled"}
+		).insert(ignore_permissions=True)
+		frappe.db.set_value(
+			"Scheduled Job Log", log.name, {"status": "Start", "creation": when}, update_modified=False
+		)
+
+	def test_run_status_is_running_while_the_run_job_rebuilds_entries(self):
+		"""
+		Before any finalise batch is enqueued, the run job itself is still working. Reporting
+		idle then makes the workbench stop polling and miss the end of the run.
+		"""
+		self._start_run(now_datetime() - datetime.timedelta(minutes=1))
+		with patch.object(mrp_run_module, "_get_batch_jobs", return_value=[]):
+			self.assertEqual(get_mrp_run_status()["status"], "running")
+
+	def test_run_status_ignores_a_run_job_stuck_past_the_ceiling(self):
+		"""A log stuck on "Start" for longer than the ceiling belongs to a dead worker."""
+		self._start_run(
+			now_datetime() - datetime.timedelta(minutes=mrp_run_module.MRP_FINALISE_CEILING_MINUTES + 1)
+		)
+		with patch.object(mrp_run_module, "_get_batch_jobs", return_value=[]):
+			self.assertEqual(get_mrp_run_status()["status"], "idle")
+
 	def test_no_previous_run_is_not_in_progress(self):
 		with patch.object(mrp_run_module, "_get_batch_jobs", return_value=[]):
 			self.assertEqual(mrp_run_module._finalise_in_progress(), (False, False))
@@ -2735,3 +2959,644 @@ class TestMRPFinaliseGuard(FrappeTestCase):
 			patch.object(mrp_run_module, "_get_batch_jobs", return_value=jobs),
 		):
 			self.assertEqual(mrp_run_module._finalise_in_progress(), (False, False))
+
+
+@patch("erpnext_mrp.mrp.tasks.mrp_run.date")
+class TestSuggestionsWithinLeadTime(FrappeTestCase):
+	"""
+	A suggested receipt is only useful if an order placed now could actually arrive in time.
+	When the lead time is longer than the distance to the shortage, the suggestion is placed in
+	a period it can never serve, and by the time it could arrive the inbound Purchase Orders have
+	already covered the gap -- leaving permanent surplus stock and inflated near-term cash.
+	"""
+
+	WAREHOUSE = "_Test Warehouse - _TC"
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.delete("MRP Entry")
+		frappe.db.delete("MRP Forecast")
+		frappe.db.delete("Purchase Order")
+		frappe.db.delete("Stock Entry")
+		frappe.db.delete("Stock Ledger Entry")
+
+		if not frappe.db.exists("MRP Settings", "MRP Settings"):
+			mrp_settings = frappe.new_doc("MRP Settings")
+		else:
+			mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
+		mrp_settings.look_ahead = 12
+		mrp_settings.periods_type = "Calendar Week"
+		mrp_settings.requirement_based_on = "Forecast only"
+		mrp_settings.item_lead_time_field = "lead_time_days | Lead Time in days"
+		mrp_settings.item_additional_lead_time_field = ""
+		mrp_settings.defer_suggestions_within_lead_time = 1
+		mrp_settings.save()
+		self.mrp_settings = mrp_settings
+
+	def tearDown(self):
+		mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
+		mrp_settings.item_condition = ""
+		mrp_settings.defer_suggestions_within_lead_time = 0
+		mrp_settings.save()
+		super().tearDown()
+
+	def _setup_item(self, item_code: str, lead_time_days: int, on_hand: int, test_start):
+		item = create_item(item_code, item_code, "_Test Item Group A", lead_time_days=lead_time_days)
+		item.lead_time_days = lead_time_days
+		item.save()
+
+		self.mrp_settings.item_condition = f"doc.item_code == '{item_code}'"
+		self.mrp_settings.save()
+
+		if on_hand:
+			make_stock_entry(
+				item_code=item_code,
+				posting_date=add_days(test_start, -1),
+				qty=on_hand,
+				to_warehouse=self.WAREHOUSE,
+				rate=10,
+				purpose="Material Receipt",
+			)
+		return item
+
+	def _entries(self, item_code: str) -> list:
+		return frappe.get_all(
+			"MRP Entry",
+			filters={"item_code": item_code},
+			fields=[
+				"name",
+				"target_date",
+				"suggested_receipts",
+				"suggested_orders",
+				"suggested_orders_value",
+				"scheduled_receipts",
+				"projected_on_hand_inventory",
+				"projected_on_hand_inventory_no_action",
+			],
+			order_by="target_date asc",
+		)
+
+	def test_no_suggestion_when_inbound_po_arrives_before_lead_time_allows(self, mock_date):
+		"""
+		Lead time 56 days (8 weeks). Shortage in W2, open PO for 200 landing in W4.
+		Nothing ordered today can arrive before W8, and by W8 the PO has already covered
+		the gap, so no order should be suggested and no surplus should be left behind.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-COVERED"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+		create_purchase_order(item_code=item_code, qty=200, delivery_date=w4, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		entries = self._entries(item_code)
+		total_suggested_orders = sum(e.suggested_orders or 0 for e in entries)
+		total_suggested_value = sum(e.suggested_orders_value or 0 for e in entries)
+
+		self.assertEqual(
+			total_suggested_orders,
+			0,
+			"No order can arrive before the inbound PO, so none should be suggested",
+		)
+		self.assertEqual(
+			total_suggested_value,
+			0,
+			"Unachievable suggestions must not inflate near-term suggested order cash",
+		)
+		self.assertEqual(
+			entries[-1].projected_on_hand_inventory,
+			entries[-1].projected_on_hand_inventory_no_action,
+			"Suggesting an order the pipeline already covers leaves permanent surplus stock",
+		)
+
+	def test_suggestion_is_netted_against_a_partially_covering_po(self, mock_date):
+		"""
+		Lead time 56 days. Shortage of 200 in W2, but only 50 is inbound in W4.
+		A suggestion is still required, but it must be netted against the inbound 50 rather
+		than repeating the full W2 shortage.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-PARTIAL"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 300})
+		create_purchase_order(item_code=item_code, qty=50, delivery_date=w4, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		entries = self._entries(item_code)
+		total_suggested_orders = sum(e.suggested_orders or 0 for e in entries)
+
+		self.assertGreater(
+			total_suggested_orders,
+			0,
+			"The inbound PO only covers part of the shortage, so a suggestion is still required",
+		)
+		self.assertEqual(
+			total_suggested_orders,
+			150,
+			"The suggestion must net off the 50 already inbound, not repeat the full 200 shortage",
+		)
+
+	def test_short_lead_time_shortage_is_still_suggested(self, mock_date):
+		"""
+		Guard against over-suppression: with a 7 day lead time, a W2 shortage can be fixed by
+		ordering in W1, so the suggestion must survive even though a PO exists later in W6.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-SHORT"
+
+		w1 = test_start + datetime.timedelta(weeks=1)
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w6 = test_start + datetime.timedelta(weeks=6)
+
+		self._setup_item(item_code, lead_time_days=7, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+		create_purchase_order(item_code=item_code, qty=200, delivery_date=w6, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		w1_entry = get_mrp_entry_by_item_week(item_code, w1)
+		w2_entry = get_mrp_entry_by_item_week(item_code, w2)
+
+		self.assertEqual(
+			w2_entry.suggested_receipts, 50, "An achievable shortage must still be flagged in W2"
+		)
+		self.assertEqual(
+			w1_entry.suggested_orders,
+			50,
+			"The order must be suggested one week ahead of the W2 receipt",
+		)
+
+	def test_long_lead_time_shortage_without_any_po_is_still_suggested(self, mock_date):
+		"""
+		Guard against suppressing real demand: the same long lead time with nothing inbound
+		must still raise a suggestion, because no pipeline supply exists to cover the gap.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-UNCOVERED"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		entries = self._entries(item_code)
+		total_suggested_orders = sum(e.suggested_orders or 0 for e in entries)
+
+		self.assertEqual(
+			total_suggested_orders,
+			50,
+			"With nothing inbound the shortage is real and must still be ordered",
+		)
+
+	def test_setting_disabled_leaves_behaviour_unchanged(self, mock_date):
+		"""
+		With the setting off, the shortage is suggested in the period it occurs even though
+		the lead time makes that delivery impossible -- the behaviour before the setting existed.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-DISABLED"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self.mrp_settings.defer_suggestions_within_lead_time = 0
+		self.mrp_settings.save()
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+		create_purchase_order(item_code=item_code, qty=200, delivery_date=w4, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		w2_entry = get_mrp_entry_by_item_week(item_code, w2)
+		entries = self._entries(item_code)
+
+		self.assertEqual(
+			w2_entry.suggested_receipts, 50, "With the setting off the W2 shortage is still suggested"
+		)
+		self.assertEqual(
+			sum(e.suggested_orders or 0 for e in entries),
+			50,
+			"With the setting off the unachievable order is still raised",
+		)
+
+	def test_lead_time_beyond_horizon_still_surfaces_netted_requirement(self, mock_date):
+		"""
+		A lead time longer than the look-ahead horizon has no fillable period inside it. The
+		requirement must be clamped to the last period rather than disappearing, and it must
+		still be netted against the inbound Purchase Order.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-BEYOND"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		# 154 days is 22 weeks, well past the 12 week look-ahead configured in setUp.
+		self._setup_item(item_code, lead_time_days=154, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 300})
+		create_purchase_order(item_code=item_code, qty=50, delivery_date=w4, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		entries = self._entries(item_code)
+
+		self.assertEqual(
+			sum(e.suggested_orders or 0 for e in entries),
+			150,
+			"A lead time past the horizon must still raise the netted requirement, not nothing",
+		)
+		self.assertEqual(
+			entries[-1].suggested_receipts,
+			150,
+			"The requirement belongs in the last period of the horizon",
+		)
+
+		# The receipt is booked in the last period, but the demand exists in W2, so urgency must
+		# be measured from W2: 14 days out, less the 154 day lead time.
+		header = get_mrp_entry_by_item_week(item_code, test_start)
+		self.assertEqual(
+			header.days_to_reorder,
+			-140,
+			"Urgency must be measured from the demand, not from the deferred receipt period",
+		)
+
+	def test_deferral_does_not_change_urgency_for_a_fillable_shortage(self, mock_date):
+		"""
+		When the shortage is far enough out for the lead time to be met, the receipt is not
+		deferred and the reported urgency must match the un-deferred calculation exactly.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-FENCE-URGENCY"
+
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self._setup_item(item_code, lead_time_days=7, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w4, "forecast_quantity": 150})
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		header = get_mrp_entry_by_item_week(item_code, test_start)
+		self.assertEqual(
+			header.days_to_reorder,
+			21,
+			"An achievable shortage 28 days out with a 7 day lead time must report 21 days",
+		)
+
+	def test_deferred_shortage_is_flagged_as_stockout(self, mock_date):
+		"""
+		The inbound PO covers the gap, so no order is suggested -- but stock still runs out in
+		W2 before the PO lands in W4. That stockout must be flagged on the header row, or the
+		item silently drops off the planner's radar.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-FLAGGED"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+		create_purchase_order(item_code=item_code, qty=200, delivery_date=w4, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		header = get_mrp_entry_by_item_week(item_code, test_start)
+		w2_entry = get_mrp_entry_by_item_week(item_code, w2)
+
+		self.assertEqual(header.has_stockout, 1, "Stock runs out before the PO arrives")
+		self.assertEqual(
+			header.first_stockout_date, w2_entry.target_date, "The stockout starts in W2, not later"
+		)
+		self.assertEqual(header.stockout_qty, 50, "W2 demand of 150 against 100 on hand is 50 short")
+
+	def test_inbound_supply_lists_open_orders_by_booked_week(self, mock_date):
+		"""
+		The open PO is the supply to pull forward. Filtered by week, it must appear only in the
+		week MRP books it as a scheduled receipt, so the drilldown matches the cell clicked.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-INBOUND"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		po = create_purchase_order(
+			item_code=item_code, qty=200, delivery_date=w4, transaction_date=test_start
+		)
+
+		inbound = get_inbound_supply(item_code)
+		self.assertEqual(len(inbound), 1)
+		self.assertEqual(inbound[0].doctype, "Purchase Order")
+		self.assertEqual(inbound[0].name, po.name)
+		self.assertEqual(inbound[0].qty, 200)
+		self.assertEqual(inbound[0].expected_date, w4)
+
+		self.assertEqual([line.name for line in get_inbound_supply(item_code, _week_key(w4))], [po.name])
+		self.assertEqual(get_inbound_supply(item_code, _week_key(w2)), [])
+
+	def test_inbound_supply_books_overdue_orders_in_the_current_week(self, mock_date):
+		"""An overdue PO is a scheduled receipt in the current week, not in the past."""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-OVERDUE"
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		po = create_purchase_order(
+			item_code=item_code,
+			qty=50,
+			delivery_date=test_start - datetime.timedelta(weeks=1),
+			transaction_date=test_start - datetime.timedelta(weeks=3),
+		)
+
+		self.assertEqual(
+			[line.name for line in get_inbound_supply(item_code, _week_key(test_start))], [po.name]
+		)
+
+		# Results from last week's run still book it in that run's first week, which is the
+		# week shown on the workbench until MRP reruns
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+		mock_date.today.return_value = test_start + datetime.timedelta(weeks=1)
+		self.assertEqual(
+			[line.name for line in get_inbound_supply(item_code, _week_key(test_start))], [po.name]
+		)
+
+	def test_fillable_shortage_is_not_a_stockout(self, mock_date):
+		"""
+		A shortage the lead time can still reach gets a suggested order, so stock never
+		actually runs out and there is nothing to expedite.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-FILLABLE"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+
+		self._setup_item(item_code, lead_time_days=7, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		header = get_mrp_entry_by_item_week(item_code, test_start)
+		self.assertEqual(header.has_stockout, 0)
+
+	def test_stockout_not_flagged_when_setting_disabled(self, mock_date):
+		"""
+		Without deferral every shortage is suggested in the period it occurs, so projected
+		stock never goes negative and the Expedite List stays empty.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-DISABLED"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+		w4 = test_start + datetime.timedelta(weeks=4)
+
+		self.mrp_settings.defer_suggestions_within_lead_time = 0
+		self.mrp_settings.save()
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+		create_purchase_order(item_code=item_code, qty=200, delivery_date=w4, transaction_date=test_start)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		header = get_mrp_entry_by_item_week(item_code, test_start)
+		self.assertEqual(header.has_stockout, 0)
+
+	def test_disabling_setting_clears_stockout_flags(self, mock_date):
+		"""
+		Turning the setting off must clear stockout flags straight away, not leave stale ones
+		behind until the next MRP run.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-CLEARED"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+		self.assertEqual(get_mrp_entry_by_item_week(item_code, test_start).has_stockout, 1)
+
+		self.mrp_settings.defer_suggestions_within_lead_time = 0
+		self.mrp_settings.save()
+
+		header = get_mrp_entry_by_item_week(item_code, test_start)
+		self.assertEqual(header.has_stockout, 0)
+		self.assertIsNone(header.first_stockout_date)
+		self.assertEqual(header.stockout_qty, 0)
+
+	def test_switching_setting_on_needs_rerun_before_stockouts_show(self, mock_date):
+		"""
+		Stockouts are only calculated during an MRP run. Switching the setting on after the
+		last run must report that a rerun is needed, rather than an empty column that reads as
+		"no stockouts".
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-STOCKOUT-STATUS"
+
+		w2 = test_start + datetime.timedelta(weeks=2)
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_forecast({"item_code": item_code, "forecast_date": w2, "forecast_quantity": 150})
+
+		self.mrp_settings.defer_suggestions_within_lead_time = 0
+		self.mrp_settings.save()
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		self.mrp_settings.defer_suggestions_within_lead_time = 1
+		self.mrp_settings.save()
+		self.assertTrue(
+			get_mrp_run_status()["settings_changed"],
+			"Switched on after the last run, so the stockouts are not calculated yet",
+		)
+		self.assertEqual(frappe.db.count("MRP Entry", {"has_stockout": 1}), 0)
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+		self.assertFalse(get_mrp_run_status()["settings_changed"])
+		self.assertEqual(frappe.db.count("MRP Entry", {"has_stockout": 1}), 1)
+
+	def test_any_calculation_setting_change_needs_rerun(self, mock_date):
+		"""
+		Every setting on the Calculation Settings tab changes the plan, so changing any of them
+		leaves the results out of date until MRP runs again.
+		"""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-SETTINGS-CHANGED"
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+		self.assertFalse(get_mrp_run_status()["settings_changed"])
+
+		self.mrp_settings.look_ahead = 13
+		self.mrp_settings.save()
+
+		self.assertTrue(get_mrp_run_status()["settings_changed"])
+
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+		self.assertFalse(get_mrp_run_status()["settings_changed"])
+
+	def test_display_setting_change_does_not_need_rerun(self, mock_date):
+		"""Display settings only change how the same results are shown, so no rerun is needed."""
+		test_start = datetime.date(2025, 11, 3)
+		mock_date.today.return_value = test_start
+		item_code = "LT-SETTINGS-DISPLAY"
+
+		self._setup_item(item_code, lead_time_days=56, on_hand=100, test_start=test_start)
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+
+		self.mrp_settings.render_supplier_name = int(not self.mrp_settings.render_supplier_name)
+		self.mrp_settings.suggested_orders_value = int(not self.mrp_settings.suggested_orders_value)
+		self.mrp_settings.save()
+
+		self.assertFalse(get_mrp_run_status()["settings_changed"])
+
+
+@patch("erpnext_mrp.mrp.tasks.mrp_run.date")
+class TestExcludedWarehouses(FrappeTestCase):
+	"""
+	Stock in warehouses excluded in MRP Settings (and in any warehouse below an excluded group)
+	must not count as on hand inventory, just like stock in rejected warehouses.
+	"""
+
+	TEST_START = datetime.date(2025, 11, 3)
+
+	def setUp(self):
+		super().setUp()
+		frappe.db.delete("MRP Entry")
+		frappe.db.delete("MRP Forecast")
+		frappe.db.delete("Stock Entry")
+		frappe.db.delete("Stock Ledger Entry")
+		frappe.db.delete("Bin")
+
+		if not frappe.db.exists("MRP Settings", "MRP Settings"):
+			mrp_settings = frappe.new_doc("MRP Settings")
+		else:
+			mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
+		mrp_settings.look_ahead = 4
+		mrp_settings.periods_type = "Calendar Week"
+		mrp_settings.requirement_based_on = "Forecast only"
+		mrp_settings.item_lead_time_field = "lead_time_days | Lead Time in days"
+		mrp_settings.item_additional_lead_time_field = ""
+		mrp_settings.set("excluded_warehouses", [])
+		mrp_settings.save()
+		self.mrp_settings = mrp_settings
+
+	def tearDown(self):
+		mrp_settings = frappe.get_doc("MRP Settings", "MRP Settings")
+		mrp_settings.item_condition = ""
+		mrp_settings.set("excluded_warehouses", [])
+		mrp_settings.save()
+		super().tearDown()
+
+	def _setup_item(self, item_code: str, stock: dict[str, int]):
+		create_item(item_code, item_code, "_Test Item Group A", lead_time_days=7)
+		self.mrp_settings.item_condition = f"doc.item_code == '{item_code}'"
+		self.mrp_settings.save()
+
+		for warehouse, qty in stock.items():
+			make_stock_entry(
+				item_code=item_code,
+				posting_date=add_days(self.TEST_START, -1),
+				qty=qty,
+				to_warehouse=warehouse,
+				rate=10,
+				purpose="Material Receipt",
+			)
+
+	def _exclude(self, *warehouses: str):
+		self.mrp_settings.set("excluded_warehouses", [{"warehouse": w} for w in warehouses])
+		self.mrp_settings.save()
+
+	def _on_hand(self, item_code: str) -> float:
+		create_mrp_item_entries()
+		process_mrp_item_entries(enqueue=False)
+		return get_mrp_entry_by_item_week(item_code, self.TEST_START).on_hand_inventory
+
+	def test_stock_in_excluded_warehouse_is_not_on_hand(self, mock_date):
+		mock_date.today.return_value = self.TEST_START
+		item_code = "EXCL-WH-DIRECT"
+		self._setup_item(item_code, {"_Test Warehouse - _TC": 100, "_Test Warehouse 1 - _TC": 50})
+
+		self.assertEqual(self._on_hand(item_code), 150, "Without exclusions all stock counts")
+
+		self._exclude("_Test Warehouse 1 - _TC")
+		self.assertEqual(self._on_hand(item_code), 100, "The excluded warehouse's 50 must not count")
+
+	def test_excluding_a_group_excludes_its_child_warehouses(self, mock_date):
+		mock_date.today.return_value = self.TEST_START
+		item_code = "EXCL-WH-GROUP"
+		self._setup_item(item_code, {"_Test Warehouse - _TC": 100, "_Test Warehouse Group-C1 - _TC": 30})
+
+		self._exclude("_Test Warehouse Group - _TC")
+		self.assertEqual(self._on_hand(item_code), 100, "Stock below an excluded group must not count")
+
+	def test_current_stock_levels_skip_excluded_warehouses(self, mock_date):
+		"""The workbench's out-of-sync check must compare like with like."""
+		mock_date.today.return_value = self.TEST_START
+		item_code = "EXCL-WH-CURRENT"
+		self._setup_item(item_code, {"_Test Warehouse - _TC": 100, "_Test Warehouse 1 - _TC": 50})
+		self._exclude("_Test Warehouse 1 - _TC")
+
+		self.assertEqual(get_current_stock_levels([item_code]), {item_code: 100})
+
+	def test_changing_excluded_warehouses_needs_rerun(self, mock_date):
+		mock_date.today.return_value = self.TEST_START
+		self._exclude("_Test Warehouse 1 - _TC")
+		changed_on = frappe.db.get_single_value("MRP Settings", "calculation_settings_changed_on")
+
+		# Saving the same exclusions again is not a change
+		self.mrp_settings.reload()
+		self.mrp_settings.save()
+		self.assertEqual(
+			frappe.db.get_single_value("MRP Settings", "calculation_settings_changed_on"), changed_on
+		)
+
+		self._exclude("_Test Warehouse 1 - _TC", "_Test Warehouse 2 - _TC")
+		self.assertGreater(
+			frappe.db.get_single_value("MRP Settings", "calculation_settings_changed_on"), changed_on
+		)

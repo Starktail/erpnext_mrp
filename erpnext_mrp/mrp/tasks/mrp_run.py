@@ -25,7 +25,7 @@ from frappe.utils import add_days, flt, get_datetime, getdate, now_datetime
 from frappe.utils.data import convert_utc_to_system_timezone
 from pypika import Order
 
-from erpnext_mrp.mrp.doctype.mrp_settings.mrp_settings import get_context
+from erpnext_mrp.mrp.doctype.mrp_settings.mrp_settings import get_context, get_excluded_warehouses
 
 
 @frappe.whitelist()
@@ -799,10 +799,21 @@ def _calculate_suggested_receipts_batch(
 	requirement_based_on: str,
 ) -> None:
 	grouped_mrp_entries = _fetch_grouped_mrp_entries(item_codes)
+	defer_within_lead_time = bool(frappe.get_cached_doc("MRP Settings").defer_suggestions_within_lead_time)
 
 	for item_code, item_mrp_entries_dicts in grouped_mrp_entries.items():
 		mrp_entry_docs = [frappe.get_doc("MRP Entry", d.name) for d in item_mrp_entries_dicts]
 		item_details = item_details_map.get(item_code)
+
+		# Nothing ordered today can arrive before the lead time has elapsed, so a shortage in an
+		# earlier period is deferred to the first period that could actually be filled. The
+		# shortfall is not lost: it carries forward through projected on hand, so the deferred
+		# period nets it against whatever the open Purchase Orders deliver in the meantime.
+		first_fillable_index = 0
+		if defer_within_lead_time:
+			first_fillable_index = min(
+				math.ceil((mrp_entry_docs[0].lead_time or 0) / 7), len(mrp_entry_docs) - 1
+			)
 
 		mrp_entry_docs[0].on_hand_inventory = sum(
 			sl.bal_qty for sl in stock_levels if sl.item_code == item_code
@@ -848,7 +859,7 @@ def _calculate_suggested_receipts_batch(
 				+ (entry.scheduled_receipts or 0)
 				- (entry.reorder_level or 0)
 			)
-			if shortage < 0:
+			if shortage < 0 and index >= first_fillable_index:
 				moq = entry.reorder_quantity or 1
 				entry.suggested_receipts = math.ceil(-shortage / moq) * moq
 
@@ -863,7 +874,7 @@ def _calculate_suggested_receipts_batch(
 			shortage_excl = (
 				(entry.on_hand_inventory_excl_reorder_level or 0) - demand + (entry.scheduled_receipts or 0)
 			)
-			if shortage_excl < 0:
+			if shortage_excl < 0 and index >= first_fillable_index:
 				moq = entry.reorder_quantity or 1
 				entry.suggested_receipts_excl_reorder_level = math.ceil(-shortage_excl / moq) * moq
 
@@ -878,9 +889,30 @@ def _calculate_suggested_receipts_batch(
 				(entry.on_hand_inventory_no_action or 0) - demand + (entry.scheduled_receipts or 0)
 			)
 
+		# A deferred shortage gets no suggested order, so it would otherwise vanish from view
+		# Flag it on the header row so the Expedite List can surface it.
+		stockout_entries = [
+			e for e in mrp_entry_docs if defer_within_lead_time and (e.projected_on_hand_inventory or 0) < 0
+		]
+		header = mrp_entry_docs[0]
+		header.has_stockout = 1 if stockout_entries else 0
+		header.first_stockout_date = stockout_entries[0].target_date if stockout_entries else None
+		header.stockout_qty = max((-e.projected_on_hand_inventory for e in stockout_entries), default=0)
+
 		# Use save() here so the row's metadata (modified/modified_by) and fetch_from fields materialise
 		for entry in mrp_entry_docs:
 			entry.save()
+
+
+def _resolve_po_item_date_column(setting_value: str | None, default: str | None = None) -> str | None:
+	"""
+	Resolve an MRP Settings field selection ("fieldname | Label") to a column on
+	'Purchase Order Item'
+	"""
+	for fieldname in ((setting_value or "").split("|")[0].strip(), default):
+		if fieldname and frappe.db.has_column("Purchase Order Item", fieldname):
+			return fieldname
+	return None
 
 
 def _fetch_open_po_lines_for_items(item_codes: list[str]) -> dict[str, list[frappe._dict]]:
@@ -894,18 +926,22 @@ def _fetch_open_po_lines_for_items(item_codes: list[str]) -> dict[str, list[frap
 
 	placeholders = ", ".join([frappe.db.escape(c) for c in item_codes])
 
-	arrival_date_col = (
-		"po_item.custom_expected_arrival_date"
-		if frappe.db.has_column("Purchase Order Item", "custom_expected_arrival_date")
-		else "NULL"
+	# The dates anchoring the payment terms are configurable, because the date a supplier
+	# originally committed to is not always the date the delay is tracked on.
+	shipment_date_field = _resolve_po_item_date_column(settings.po_item_shipment_date_field, "schedule_date")
+	arrival_date_field = _resolve_po_item_date_column(
+		settings.po_item_arrival_date_field, "custom_expected_arrival_date"
 	)
+	shipment_date_col = f"po_item.`{shipment_date_field}`" if shipment_date_field else "NULL"
+	arrival_date_col = f"po_item.`{arrival_date_field}`" if arrival_date_field else "NULL"
 
 	sql_query = f"""# nosemgrep: frappe-sql-format-injection
         SELECT
             po_item.item_code,
             po.transaction_date,
             po_item.schedule_date,
-            {arrival_date_col} AS custom_expected_arrival_date,
+            {shipment_date_col} AS shipment_date,
+            {arrival_date_col} AS arrival_date,
             (po_item.qty - po_item.received_qty) * po_item.base_rate AS remaining_value
         FROM `tabPurchase Order Item` AS po_item
         JOIN `tabPurchase Order` AS po ON po_item.parent = po.name
@@ -923,6 +959,42 @@ def _fetch_open_po_lines_for_items(item_codes: list[str]) -> dict[str, list[frap
 	for row in rows:
 		grouped.setdefault(row.item_code, []).append(row)
 	return grouped
+
+
+def _first_requirement_date(mrp_entry_docs: list, include_reorder_level: bool):
+	"""
+	The date the material is first needed, which is not necessarily the period the suggested
+	receipt is booked in: deferring a suggestion to the first period the lead time allows moves
+	the receipt, not the date the demand exists. Reorder urgency has to be measured against the
+	demand, otherwise a deferred requirement looks less overdue than it is.
+
+	Up to the first shortage the projection without suggested orders is identical to the one
+	with them, so its first dip below the safety stock floor is that shortage. Returns None when
+	no dip is found, leaving the caller to fall back to the receipt's own period.
+	"""
+	for entry in mrp_entry_docs:
+		floor = (entry.reorder_level or 0) if include_reorder_level else 0
+		if (entry.projected_on_hand_inventory_no_action or 0) < floor:
+			return entry.target_date
+	return None
+
+
+def _get_fallback_valuation_rate(item_code: str, stock_levels: list) -> float:
+	"""
+	Average valuation rate across the warehouses holding an item, weighted by the quantity
+	in each warehouse. An unweighted average would let a single sample piece in one warehouse
+	count as much as the bulk stock in another and skew the value of the suggested orders.
+	"""
+	item_rows = [sl for sl in stock_levels if sl.item_code == item_code and sl.val_rate > 0]
+	if not item_rows:
+		return 0
+
+	rows_with_stock = [sl for sl in item_rows if sl.bal_qty > 0]
+	total_qty = sum(sl.bal_qty for sl in rows_with_stock)
+	if not total_qty:
+		return sum(sl.val_rate for sl in item_rows) / len(item_rows)
+
+	return sum(sl.val_rate * sl.bal_qty for sl in rows_with_stock) / total_qty
 
 
 def _finalise_item_batch(
@@ -943,10 +1015,7 @@ def _finalise_item_batch(
 
 		price = item_prices.get(item_code)
 		if not price:
-			item_stock_levels = [
-				sl.val_rate for sl in stock_levels if sl.item_code == item_code and sl.val_rate > 0
-			]
-			valuation_rate = sum(item_stock_levels) / len(item_stock_levels) if item_stock_levels else 0
+			valuation_rate = _get_fallback_valuation_rate(item_code, stock_levels)
 			price = valuation_rate or (item_details.get("fall_back_valuation_rate") if item_details else None)
 
 		for index, entry in reversed(list(enumerate(mrp_entry_docs))):
@@ -965,7 +1034,9 @@ def _finalise_item_batch(
 
 		first_shortage_entry = next((e for e in mrp_entry_docs if e.suggested_receipts > 0), None)
 		if first_shortage_entry:
-			needed_date = getdate(first_shortage_entry.target_date)
+			needed_date = getdate(
+				_first_requirement_date(mrp_entry_docs, True) or first_shortage_entry.target_date
+			)
 			lead_time = first_shortage_entry.lead_time or 0
 			order_date = add_days(needed_date, -lead_time)
 			mrp_entry_docs[0].days_to_reorder = (getdate(order_date) - today).days
@@ -978,7 +1049,9 @@ def _finalise_item_batch(
 			(e for e in mrp_entry_docs if e.suggested_receipts_excl_reorder_level > 0), None
 		)
 		if first_shortage_excl_entry:
-			needed_date = getdate(first_shortage_excl_entry.target_date)
+			needed_date = getdate(
+				_first_requirement_date(mrp_entry_docs, False) or first_shortage_excl_entry.target_date
+			)
 			lead_time = first_shortage_excl_entry.lead_time or 0
 			order_date = add_days(needed_date, -lead_time)
 			mrp_entry_docs[0].days_to_reorder_excl_reorder_level = (getdate(order_date) - today).days
@@ -1051,8 +1124,8 @@ def _finalise_item_batch(
 
 			# Calculate Scheduled Receipts Payable using actual PO dates.
 			# Each open PO line is processed individually so its own transaction_date (order),
-			# schedule_date (shipment/ETD), and custom_expected_arrival_date (arrival/ETA) can be used
-			# as the base date for the matching payment term type.
+			# shipment date and arrival date can be used as the base date for the matching
+			# payment term type. The shipment and arrival columns are chosen in MRP Settings.
 			item_po_lines = po_lines_by_item.get(item_code, [])
 
 			if supplier_name and payment_terms_template and item_po_lines:
@@ -1065,13 +1138,12 @@ def _finalise_item_batch(
 					order_date = (
 						getdate(po_line.get("transaction_date")) if po_line.get("transaction_date") else None
 					)
-					shipment_date = (
-						getdate(po_line.get("schedule_date")) if po_line.get("schedule_date") else None
-					)
+					# The configured shipment date field may be optional and left empty on a
+					# line, so fall back to the required-by date rather than losing the anchor.
+					shipment_date = po_line.get("shipment_date") or po_line.get("schedule_date")
+					shipment_date = getdate(shipment_date) if shipment_date else None
 					arrival_date = (
-						getdate(po_line.get("custom_expected_arrival_date"))
-						if po_line.get("custom_expected_arrival_date")
-						else shipment_date
+						getdate(po_line.get("arrival_date")) if po_line.get("arrival_date") else shipment_date
 					)
 					posting_date = arrival_date or shipment_date or order_date or date.today()
 
@@ -1334,6 +1406,112 @@ def get_forecast_demand_breakdown(item_code: str, week_key: str) -> dict:
 	}
 
 
+@frappe.whitelist()
+def get_inbound_supply(item_code: str, week_key: str | None = None) -> list[dict]:
+	"""
+	Open Purchase Orders and Work Orders for an item: the supply to pull forward when the item
+	runs out before a new order could arrive. Given a week, only the orders MRP books as
+	scheduled receipts in that week.
+	"""
+	frappe.has_permission("MRP Entry", "read", throw=True)
+
+	settings = frappe.get_cached_doc("MRP Settings")
+	lines = _fetch_inbound_supply([item_code], settings).get(item_code, [])
+	if not week_key:
+		return lines
+
+	# MRP books overdue orders as scheduled receipts in the first period of the run, which is
+	# not necessarily this week when the results are from an earlier run
+	first_period = getdate(
+		frappe.db.get_value("MRP Entry", {"item_code": item_code, "is_header": 1}, "target_date")
+		or date.today()
+	)
+	calendar_week = _week_key_to_calendar_week(week_key)
+	return [
+		line
+		for line in lines
+		if line.expected_date and _calendar_week(max(line.expected_date, first_period)) == calendar_week
+	]
+
+
+def _calendar_week(day: date) -> str:
+	year, week, _weekday = day.isocalendar()
+	return f"{year}CW{week:02d}"
+
+
+def _settings_changed_since_last_run() -> bool:
+	"""
+	Whether a setting on the Calculation Settings tab changed after MRP last calculated the plan,
+	leaving the results out of date until MRP runs again.
+	"""
+	changed_on = frappe.get_cached_doc("MRP Settings").calculation_settings_changed_on
+	if not changed_on:
+		return False
+
+	last_calculated = frappe.db.get_value("MRP Entry", {"is_header": 1}, "max(modified)")
+	return not last_calculated or get_datetime(last_calculated) < get_datetime(changed_on)
+
+
+def _fetch_inbound_supply(item_codes: list[str], settings) -> dict[str, list[frappe._dict]]:
+	"""
+	Open Purchase Order and Work Order lines per item, dated the same way MRP books them as
+	scheduled receipts so the Expedite List agrees with the workbench.
+	"""
+	receiving_date_field = _resolve_po_item_date_column(settings.po_item_delivery_date_field, "schedule_date")
+
+	po = frappe.qb.DocType("Purchase Order")
+	po_item = frappe.qb.DocType("Purchase Order Item")
+	po_query = (
+		frappe.qb.from_(po_item)
+		.join(po)
+		.on(po_item.parent == po.name)
+		.select(
+			po_item.item_code,
+			po.name,
+			po.supplier,
+			po.supplier_name,
+			getattr(po_item, receiving_date_field).as_("expected_date"),
+			((po_item.qty - po_item.received_qty) * po_item.conversion_factor).as_("qty"),
+		)
+		.where(po_item.qty > po_item.received_qty)
+		.where(po.status.notin(["Closed", "Delivered", "Cancelled"]))
+		.where(po.docstatus == 1)
+		.where(po_item.delivered_by_supplier.isnull() | (po_item.delivered_by_supplier == 0))
+		.where(po_item.item_code.isin(item_codes))
+	)
+	if not settings.assume_remaining_qty:
+		po_query = po_query.where(po_item.received_qty.isnull() | (po_item.received_qty == 0))
+	po_lines = po_query.run(as_dict=True)
+	for line in po_lines:
+		line.doctype = "Purchase Order"
+
+	work_order = frappe.qb.DocType("Work Order")
+	work_orders = (
+		frappe.qb.from_(work_order)
+		.select(
+			work_order.production_item.as_("item_code"),
+			work_order.name,
+			work_order.planned_start_date.as_("expected_date"),
+			(work_order.qty - work_order.produced_qty).as_("qty"),
+		)
+		.where(work_order.status.notin(["Stopped", "Completed", "Closed", "Cancelled"]))
+		.where(work_order.docstatus == 1)
+		.where(work_order.qty > work_order.produced_qty)
+		.where(work_order.production_item.isin(item_codes))
+	).run(as_dict=True)
+	for line in work_orders:
+		line.doctype = "Work Order"
+
+	lines = po_lines + work_orders
+	for line in lines:
+		line.expected_date = getdate(line.expected_date) if line.expected_date else None
+
+	grouped: dict[str, list[frappe._dict]] = {}
+	for line in sorted(lines, key=lambda line: line.expected_date or date.max):
+		grouped.setdefault(line.item_code, []).append(line)
+	return grouped
+
+
 def _process_suggested_receipts_for_level(
 	level: int,
 	stock_levels: list,
@@ -1423,15 +1601,11 @@ def _finalise_suggestions(
 		_publish_mrp_run_complete()
 
 
-def _get_rejected_warehouses() -> set[str]:
-	return set(frappe.db.sql_list("SELECT name FROM `tabWarehouse` WHERE is_rejected_warehouse = 1"))
-
-
 def _process_levels_sequentially(enqueue: bool) -> None:
 	filters = frappe._dict({"from_date": date.today(), "to_date": date.today()})
 	stock_level_report = execute_stock_balance_report(filters=filters)
-	rejected_warehouses = _get_rejected_warehouses()
-	stock_levels = [sl for sl in stock_level_report[1] if sl.get("warehouse") not in rejected_warehouses]
+	excluded_warehouses = get_excluded_warehouses()
+	stock_levels = [sl for sl in stock_level_report[1] if sl.get("warehouse") not in excluded_warehouses]
 
 	settings = frappe.get_cached_doc("MRP Settings")
 	requirement_based_on = settings.requirement_based_on
@@ -1617,6 +1791,13 @@ def _get_batch_jobs() -> list:
 @frappe.whitelist()
 def get_mrp_run_status() -> dict:
 	"""Return the current MRP run status for the UI status bar."""
+	status = _get_mrp_run_status()
+	status["settings_changed"] = _settings_changed_since_last_run()
+	return status
+
+
+def _get_mrp_run_status() -> dict:
+	last_run = None
 	last_log = frappe.get_all(
 		"Scheduled Job Log",
 		filters={"scheduled_job_type": "mrp_run.mrp_run"},
@@ -1630,6 +1811,13 @@ def get_mrp_run_status() -> dict:
 		if last_log[0].status == "Failed":
 			errors = [(last_log[0].details or "")[:500]]
 			return {"status": "failed", "last_run": str(last_run), "errors": errors}
+
+		# The run job itself is still rebuilding the entries, before any finalise batch exists.
+		# A log stuck on "Start" past the ceiling belongs to a dead worker, not a live run.
+		if last_log[0].status == "Start" and now_datetime() - get_datetime(last_run) < timedelta(
+			minutes=MRP_FINALISE_CEILING_MINUTES
+		):
+			return {"status": "running", "last_run": str(last_run), "errors": []}
 
 		batch_jobs = _get_batch_jobs()
 
