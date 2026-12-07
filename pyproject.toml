@@ -4,7 +4,7 @@ authors = [
     { name = "Starktail (Pty) Ltd", email = "support@starktail.com"}
 ]
 description = "MRP Tools for ERPNext"
-requires-python = ">=3.10"
+requires-python = ">=3.14"
 readme = "README.md"
 dynamic = ["version"]
 dependencies = [
@@ -25,7 +25,7 @@ frappe = ">=16.0.0,<17.0.0"
 
 [tool.ruff]
 line-length = 110
-target-version = "py310"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = [
