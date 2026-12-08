@@ -5,8 +5,8 @@ from unittest.mock import patch
 
 import frappe
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+from erpnext.tests.utils import ERPNextTestSuite
 from frappe.custom.doctype.custom_field.custom_field import create_custom_field
-from frappe.tests.utils import FrappeTestCase
 from frappe.utils import add_days, add_to_date, now_datetime
 
 from erpnext_mrp.api import get_current_stock_levels
@@ -16,6 +16,7 @@ from erpnext_mrp.mrp.tasks.mrp_run import (
 	create_mrp_item_entries,
 	get_forecast_coverage_status,
 	get_inbound_supply,
+	get_mrp_run_job_type,
 	get_mrp_run_status,
 	process_mrp_item_entries,
 )
@@ -30,7 +31,7 @@ test_data_file_forecast = os.path.join(
 
 
 @patch("erpnext_mrp.mrp.tasks.mrp_run.date")
-class TestMRPRun(FrappeTestCase):
+class TestMRPRun(ERPNextTestSuite):
 	"""
 	Integration tests for mrp_run(), using test_mrp_data.json as mock data.
 	"""
@@ -2220,6 +2221,7 @@ def create_payment_terms_templates():
 	from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_term
 
 	create_payment_term("_Test Payment Term 0 days after invoice")
+	frappe.db.set_value("Payment Term", "_Test Payment Term 0 days after invoice", "custom_due_date", None)
 
 	if not frappe.db.exists("Payment Terms Template", "_Test 0 days after invoice"):
 		frappe.get_doc(
@@ -2229,7 +2231,7 @@ def create_payment_terms_templates():
 				"terms": [
 					{
 						"doctype": "Payment Terms Template Detail",
-						"payment_term": "_Test 0 days after invoice",
+						"payment_term": "_Test Payment Term 0 days after invoice",
 						"invoice_portion": 100.00,
 						"credit_days_based_on": "Day(s) after invoice date",
 						"credit_days": 0,
@@ -2239,6 +2241,7 @@ def create_payment_terms_templates():
 		).insert()
 
 	create_payment_term("_Test Payment Term 14 days after invoice")
+	frappe.db.set_value("Payment Term", "_Test Payment Term 14 days after invoice", "custom_due_date", None)
 
 	if not frappe.db.exists("Payment Terms Template", "_Test 14 days after invoice"):
 		frappe.get_doc(
@@ -2248,7 +2251,7 @@ def create_payment_terms_templates():
 				"terms": [
 					{
 						"doctype": "Payment Terms Template Detail",
-						"payment_term": "_Test 14 days after invoice",
+						"payment_term": "_Test Payment Term 14 days after invoice",
 						"invoice_portion": 100.00,
 						"credit_days_based_on": "Day(s) after invoice date",
 						"credit_days": 14,
@@ -2265,14 +2268,14 @@ def create_payment_terms_templates():
 				"terms": [
 					{
 						"doctype": "Payment Terms Template Detail",
-						"payment_term": "_Test 0 days after invoice",
+						"payment_term": "_Test Payment Term 0 days after invoice",
 						"invoice_portion": 50.00,
 						"credit_days_based_on": "Day(s) after invoice date",
 						"credit_days": 0,
 					},
 					{
 						"doctype": "Payment Terms Template Detail",
-						"payment_term": "_Test 14 days after invoice",
+						"payment_term": "_Test Payment Term 14 days after invoice",
 						"invoice_portion": 50.00,
 						"credit_days_based_on": "Day(s) after invoice date",
 						"credit_days": 14,
@@ -2353,7 +2356,7 @@ def create_payment_terms_templates():
 
 
 @patch("erpnext_mrp.mrp.tasks.mrp_run.date")
-class TestGetForecastCoverageStatus(FrappeTestCase):
+class TestGetForecastCoverageStatus(ERPNextTestSuite):
 	def setUp(self):
 		super().setUp()
 		frappe.db.delete("MRP Forecast")
@@ -2428,7 +2431,7 @@ class TestGetForecastCoverageStatus(FrappeTestCase):
 
 
 @patch("erpnext_mrp.mrp.tasks.mrp_run.date")
-class TestScheduledReceiptsPayableWithActualPODates(FrappeTestCase):
+class TestScheduledReceiptsPayableWithActualPODates(ERPNextTestSuite):
 	"""
 	Verifies that scheduled_receipts_value_payable uses actual PO dates instead of
 	lead-time back-calculation when payment term custom_due_date is set.
@@ -2862,7 +2865,7 @@ def _ensure_payment_terms_for_actual_dates():
 		).insert()
 
 
-class TestMRPFinaliseGuard(FrappeTestCase):
+class TestMRPFinaliseGuard(ERPNextTestSuite):
 	"""
 	Unit tests for _finalise_in_progress(): the stateless, age-filtered, fail-open run guard.
 	The queue read (_get_batch_jobs) and the tz conversion are patched so the decision logic is
@@ -2874,11 +2877,15 @@ class TestMRPFinaliseGuard(FrappeTestCase):
 	def setUp(self):
 		super().setUp()
 		# Remove any pre-existing logs so the "most recent run" is the one we set up.
-		frappe.db.delete("Scheduled Job Log", {"scheduled_job_type": "mrp_run.mrp_run"})
+		frappe.db.delete("Scheduled Job Log", {"scheduled_job_type": get_mrp_run_job_type()})
 
 	def _set_last_run(self, when):
 		log = frappe.get_doc(
-			{"doctype": "Scheduled Job Log", "scheduled_job_type": "mrp_run.mrp_run", "status": "Complete"}
+			{
+				"doctype": "Scheduled Job Log",
+				"scheduled_job_type": get_mrp_run_job_type(),
+				"status": "Complete",
+			}
 		).insert(ignore_permissions=True)
 		frappe.db.set_value("Scheduled Job Log", log.name, "creation", when, update_modified=False)
 
@@ -2890,7 +2897,11 @@ class TestMRPFinaliseGuard(FrappeTestCase):
 	def _start_run(self, when):
 		# Frappe marks a running job's log "Start" with db_set, bypassing the Select options
 		log = frappe.get_doc(
-			{"doctype": "Scheduled Job Log", "scheduled_job_type": "mrp_run.mrp_run", "status": "Scheduled"}
+			{
+				"doctype": "Scheduled Job Log",
+				"scheduled_job_type": get_mrp_run_job_type(),
+				"status": "Scheduled",
+			}
 		).insert(ignore_permissions=True)
 		frappe.db.set_value(
 			"Scheduled Job Log", log.name, {"status": "Start", "creation": when}, update_modified=False
@@ -2912,6 +2923,18 @@ class TestMRPFinaliseGuard(FrappeTestCase):
 		)
 		with patch.object(mrp_run_module, "_get_batch_jobs", return_value=[]):
 			self.assertEqual(get_mrp_run_status()["status"], "idle")
+
+	def test_run_status_last_run_is_none_before_the_first_run(self):
+		"""The workbench shows "MRP has not run yet." only for a null last_run, not the string "None"."""
+		status = get_mrp_run_status()
+		self.assertEqual(status["status"], "idle")
+		self.assertIsNone(status["last_run"])
+
+	def test_run_status_reports_the_last_run_time(self):
+		when = now_datetime() - datetime.timedelta(days=1)
+		self._set_last_run(when)
+		with patch.object(mrp_run_module, "_get_batch_jobs", return_value=[]):
+			self.assertEqual(get_mrp_run_status()["last_run"], str(when))
 
 	def test_no_previous_run_is_not_in_progress(self):
 		with patch.object(mrp_run_module, "_get_batch_jobs", return_value=[]):
@@ -2962,7 +2985,7 @@ class TestMRPFinaliseGuard(FrappeTestCase):
 
 
 @patch("erpnext_mrp.mrp.tasks.mrp_run.date")
-class TestSuggestionsWithinLeadTime(FrappeTestCase):
+class TestSuggestionsWithinLeadTime(ERPNextTestSuite):
 	"""
 	A suggested receipt is only useful if an order placed now could actually arrive in time.
 	When the lead time is longer than the distance to the shortage, the suggestion is placed in
@@ -3497,7 +3520,7 @@ class TestSuggestionsWithinLeadTime(FrappeTestCase):
 
 
 @patch("erpnext_mrp.mrp.tasks.mrp_run.date")
-class TestExcludedWarehouses(FrappeTestCase):
+class TestExcludedWarehouses(ERPNextTestSuite):
 	"""
 	Stock in warehouses excluded in MRP Settings (and in any warehouse below an excluded group)
 	must not count as on hand inventory, just like stock in rejected warehouses.

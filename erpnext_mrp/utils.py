@@ -1,35 +1,11 @@
 import frappe
-from erpnext.setup.utils import enable_all_roles_and_domains
-from frappe.utils import now_datetime
+from frappe.desk.page.setup_wizard.setup_wizard import disable_future_access
 
 
-def before_tests():
-	frappe.clear_cache()
-	# complete setup if missing
-	from frappe.desk.page.setup_wizard.setup_wizard import setup_complete
+def complete_setup_wizard():
+	"""Mark the setup wizard done on a test site so Desk opens for UI tests.
 
-	print("Running before_tests")
-
-	if not frappe.db.a_row_exists("Company"):
-		print("Running setup_complete because company does not exist")
-		current_year = now_datetime().year
-		setup_complete(
-			{
-				"currency": "ZAR",
-				"full_name": "Test User",
-				"company_name": "Sun Power Pty Ltd",
-				"timezone": "Africa/Johannesburg",
-				"company_abbr": "SP",
-				"industry": "Manufacturing",
-				"country": "South Africa",
-				"fy_start_date": f"{current_year}-01-01",
-				"fy_end_date": f"{current_year}-12-31",
-				"language": "english",
-				"company_tagline": "Testing",
-				"email": "test@erpnext.com",
-				"password": "test",
-				"chart_of_accounts": "Standard",
-			}
-		)
-	enable_all_roles_and_domains()
-	frappe.db.commit()  # nosemgrep
+	ERPNext v16 test data creates the master records but never completes the wizard.
+	"""
+	frappe.db.set_value("Installed Application", {"has_setup_wizard": 1}, "is_setup_complete", 1)
+	disable_future_access()

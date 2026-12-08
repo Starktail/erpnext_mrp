@@ -8,11 +8,11 @@ sudo apt update
 sudo apt remove mysql-server mysql-client
 sudo apt install libcups2-dev redis-server mariadb-client libmariadb-dev
 # Dependencies for cypress: https://docs.cypress.io/guides/continuous-integration/introduction#UbuntuDebian
-sudo apt-get install libgtk2.0-0 libgtk-3-0 libgbm-dev libnotify-dev libgconf-2-4 libnss3 libxss1 libasound2 libxtst6 xauth xvfb
+sudo apt-get install libgtk2.0-0t64 libgtk-3-0t64 libgbm-dev libnotify-dev libnss3 libxss1 libasound2t64 libxtst6 xauth xvfb
 
 pip install frappe-bench
 
-bench init --skip-assets --python "$(which python)" --frappe-branch "$TEST_AGAINST_FRAPPE_VERSION" ~/frappe-bench          
+bench init --skip-assets --python "$(which python)" --frappe-branch "$TEST_AGAINST_FRAPPE_VERSION" ~/frappe-bench
 
 mkdir ~/frappe-bench/sites/test_site
 cp -r "${GITHUB_WORKSPACE}/.github/helper/site_config.json" ~/frappe-bench/sites/test_site/
@@ -46,10 +46,8 @@ bench get-app https://github.com/frappe/erpnext --branch $TEST_AGAINST_ERPNEXT_V
 
 
 bench get-app --overwrite erpnext_mrp "${GITHUB_WORKSPACE}"
-bench --verbose setup env --python python3.10
+bench --verbose setup env --python python3.14
 bench --verbose setup requirements --dev
-
-~/frappe-bench/env/bin/python -m pip install --force-reinstall "setuptools==81.0.0"
 
 bench start &>> ~/frappe-bench/bench_start.log &
 CI=Yes bench build --app frappe &

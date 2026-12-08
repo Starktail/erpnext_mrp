@@ -32,7 +32,7 @@ from erpnext_mrp.mrp.doctype.mrp_settings.mrp_settings import get_context, get_e
 def trigger_mrp_run():
 	from frappe.utils.background_jobs import is_job_enqueued
 
-	sj = frappe.get_cached_doc("Scheduled Job Type", "mrp_run.mrp_run")
+	sj = frappe.get_cached_doc("Scheduled Job Type", get_mrp_run_job_type())
 	if is_job_enqueued(sj.rq_job_id):
 		frappe.throw(_("An MRP run is already in progress. Please wait for it to complete."))
 	in_progress, _stale = _finalise_in_progress()
@@ -92,6 +92,12 @@ def get_forecast_coverage_status() -> dict:
 # If the previous run's finalise batches have been "in progress" longer than this, treat them as
 # dead (e.g. the long-queue worker is down) and rebuild anyway rather than block forever.
 MRP_FINALISE_CEILING_MINUTES = 120
+MRP_RUN_METHOD = "erpnext_mrp.mrp.tasks.mrp_run.mrp_run"
+
+
+def get_mrp_run_job_type() -> str:
+	"""Name of the Scheduled Job Type for mrp_run; v16 names job types by hash, not by method."""
+	return frappe.db.get_value("Scheduled Job Type", {"method": MRP_RUN_METHOD})
 
 
 def mrp_run(enqueue: bool = True):
@@ -131,7 +137,7 @@ def _finalise_in_progress() -> tuple[bool, bool]:
 	"""
 	last_run = frappe.db.get_value(
 		"Scheduled Job Log",
-		{"scheduled_job_type": "mrp_run.mrp_run"},
+		{"scheduled_job_type": get_mrp_run_job_type()},
 		"creation",
 		order_by="creation desc",
 	)
@@ -1386,7 +1392,7 @@ def get_forecast_demand_breakdown(item_code: str, week_key: str) -> dict:
 
 	last_run = frappe.db.get_value(
 		"Scheduled Job Log",
-		{"scheduled_job_type": "mrp_run.mrp_run"},
+		{"scheduled_job_type": get_mrp_run_job_type()},
 		"creation",
 		order_by="creation desc",
 	)
@@ -1448,7 +1454,7 @@ def _settings_changed_since_last_run() -> bool:
 	if not changed_on:
 		return False
 
-	last_calculated = frappe.db.get_value("MRP Entry", {"is_header": 1}, "max(modified)")
+	last_calculated = frappe.db.get_value("MRP Entry", {"is_header": 1}, "modified", order_by="modified desc")
 	return not last_calculated or get_datetime(last_calculated) < get_datetime(changed_on)
 
 
@@ -1783,8 +1789,7 @@ def _get_batch_jobs() -> list:
 	return [
 		j
 		for j in all_jobs
-		if j.job_name
-		in ["erpnext_mrp.mrp.tasks.mrp_run._finalise_item_batch", "erpnext_mrp.mrp.tasks.mrp_run.mrp_run"]
+		if j.job_name in ["erpnext_mrp.mrp.tasks.mrp_run._finalise_item_batch", MRP_RUN_METHOD]
 	]
 
 
@@ -1800,7 +1805,7 @@ def _get_mrp_run_status() -> dict:
 	last_run = None
 	last_log = frappe.get_all(
 		"Scheduled Job Log",
-		filters={"scheduled_job_type": "mrp_run.mrp_run"},
+		filters={"scheduled_job_type": get_mrp_run_job_type()},
 		fields=["creation", "status", "details"],
 		order_by="creation desc",
 		limit=1,
@@ -1836,4 +1841,4 @@ def _get_mrp_run_status() -> dict:
 			errors = [{"job": f.name, "error": (f.exc_info or "")[:500]} for f in failed]
 			return {"status": "failed", "last_run": str(last_run), "errors": errors}
 
-	return {"status": "idle", "last_run": str(last_run), "errors": []}
+	return {"status": "idle", "last_run": str(last_run) if last_run else None, "errors": []}
