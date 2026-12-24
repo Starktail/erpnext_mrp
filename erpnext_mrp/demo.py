@@ -321,4 +321,3 @@ def run_mrp_like_the_scheduler():
 	scheduled_job.log_status("Start")
 	mrp_run(enqueue=False)
 	scheduled_job.log_status("Complete")
-	frappe.db.commit()
