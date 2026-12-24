@@ -9,7 +9,7 @@ from datetime import timedelta
 import frappe
 from frappe.utils import add_days, getdate, today
 
-from erpnext_mrp.mrp.tasks.mrp_run import mrp_run
+from erpnext_mrp.mrp.tasks.mrp_run import get_mrp_run_job_type, mrp_run
 
 SUPPLIERS = [
 	"Rhein Cycle Parts GmbH",
@@ -311,4 +311,14 @@ def seed():
 	demo_data = DemoData()
 	if not demo_data.is_seeded:
 		demo_data.create()
+	run_mrp_like_the_scheduler()
+
+
+def run_mrp_like_the_scheduler():
+	"""Run MRP in this process and log it as a scheduled job, which is where the workbench reads the last run."""
+	scheduled_job = frappe.get_doc("Scheduled Job Type", get_mrp_run_job_type())
+	scheduled_job.scheduler_log = None
+	scheduled_job.log_status("Start")
 	mrp_run(enqueue=False)
+	scheduled_job.log_status("Complete")
+	frappe.db.commit()
