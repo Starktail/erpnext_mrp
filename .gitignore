@@ -15,8 +15,14 @@ yarn.lock
 # Docs
 docs/.vitepress/dist
 docs/.vitepress/cache
+docs/showcase
 plan*.md
 
 # Frontend artifacts
 dist/
 erpnext_mrp/public/erpnext_mrp
+
+# E2E (Playwright)
+e2e/.auth
+test-results
+playwright-report

@@ -79,11 +79,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-yarn-
 
-      - name: Cache cypress binary
+      - name: Cache Playwright browsers
         uses: actions/cache@v6
         with:
-          path: ~/.cache/Cypress
-          key: ${{ runner.os }}-cypress
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('package.json') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
 
       - name: Install
         run: |
@@ -97,30 +99,35 @@ jobs:
         env:
           TYPE: server
 
-      - name: Run UI Tests
+      - name: Build Frontend
+        working-directory: /home/runner/frappe-bench
+        run: bench build --app erpnext_mrp
+        env:
+          CI: 'Yes'
+
+      - name: Configure Site for UI Tests
         working-directory: /home/runner/frappe-bench
         run: |
-          set -x
-          echo "Setting Up Procfile..."
-
-          sed -i 's/^watch:/# watch:/g' Procfile
-          sed -i 's/^schedule:/# schedule:/g' Procfile
-          if [ "$TYPE" == "server" ]; then
-            sed -i 's/^socketio:/# socketio:/g' Procfile;
-            sed -i 's/^redis_socketio:/# redis_socketio:/g' Procfile;
-          fi
-
+          bench --site test_site set-config host_name "http://test_site:8000"
           bench --site test_site execute erpnext_mrp.utils.complete_setup_wizard
+          bench --site test_site execute erpnext_mrp.demo.seed
 
-          echo "Starting Bench..."
-          export FRAPPE_TUNE_GC=True
-          bench start &> bench_start.log &
-          bench --site test_site run-ui-tests erpnext_mrp --headless -- --record
+      - name: Wait for Frappe Server
+        run: |
+          timeout 120 bash -c 'until curl -s http://test_site:8000 > /dev/null; do sleep 2; done'
+          echo "Frappe server is ready!"
 
+      - name: Install Playwright
+        run: |
+          yarn install --ignore-scripts
+          npx playwright install --with-deps chromium
 
+      - name: Run Playwright Tests
+        run: yarn test:e2e
         env:
-          TYPE: server
-          CYPRESS_RECORD_KEY: ${{ secrets.CYPRESS_RECORD_KEY }}
+          BASE_URL: http://test_site:8000
+          FRAPPE_USER: Administrator
+          FRAPPE_PASSWORD: admin
 
       - name: Upload coverage data
         uses: codecov/codecov-action@v3
@@ -131,13 +138,21 @@ jobs:
           files: /home/runner/frappe-bench/sites/coverage.xml
           verbose: true
 
-      - name: Upload UI coverage data
-        uses: codecov/codecov-action@v7
+      - name: Upload Playwright Report
+        uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: Cypress
-          # fail_ci_if_error: true
-          files: /home/runner/frappe-bench/apps/frappe/.cypress-coverage/clover.xml
-          verbose: true
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+      - name: Upload Test Results
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 7
 
       - name: Show bench output
         if: ${{ failure() }}

@@ -1,18 +1,16 @@
 <template>
-  <div class="h-full flex flex-col w-full mt-8">
+  <div class="h-full px-4 py-3">
     <n-data-table
       ref="tableRef"
       :columns="columns"
       :data="forecastRows"
       :row-key="rowKey"
       :loading="isLoading"
-      :bordered="true"
-      :single-line="false"
+      :bordered="false"
       size="small"
       :pagination="pagination"
-      class="h-[500px]"
+      class="mrp-table h-full"
       flex-height
-      striped
     />
   </div>
 </template>
@@ -23,14 +21,14 @@ import { NDataTable } from 'naive-ui'
 import { createListResource } from 'frappe-ui'
 
 const pagination = ref({
-  pageSize: 10,
+  pageSize: 20,
 })
 
 const forecast_data = createListResource({
   doctype: 'MRP Forecast',
   fields: ['name', 'item_code', 'forecast_quantity', 'forecast_date'],
   orderBy: 'creation desc',
-  limit: 1000, // Fetch a larger dataset to pivot
+  pageLength: 1000, // Fetch a larger dataset to pivot
   auto: true,
 })
 
@@ -73,14 +71,24 @@ const columns = computed(() => {
 
   tableData.value.months.forEach((month) => {
     cols.push({
-      title: month,
+      title: formatMonth(month),
       key: month,
+      align: 'right',
+      className: 'week-column',
       sorter: 'default',
     })
   })
 
   return cols
 })
+
+function formatMonth(month) {
+  return new Date(`${month}-01`).toLocaleDateString(undefined, {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC',
+  })
+}
 
 function rowKey(rowData) {
   return rowData.item_code

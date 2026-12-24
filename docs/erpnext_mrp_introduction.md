@@ -10,11 +10,14 @@ By analyzing demand from sales orders and forecasts, and considering current inv
 - **BOM-Level Based Calculations**: The MRP engine correctly calculates demand for sub-assemblies and raw materials by exploding the Bill of Materials (BOM) for top-level items.
 - **Time-Phased Planning Horizon**: View material requirements, inventory projections, and suggested orders across a configurable look-ahead period, presented in weekly buckets.
 - **Demand from Multiple Sources**: Consolidates demand from both firm Sales Orders and user-defined MRP Forecasts.
-- **Interactive MRP Workbench**: A modern, grid-based interface to visualize the complete MRP plan, identify potential shortages, and take action.
+- **Interactive MRP Workbench**: A modern, grid-based interface to visualize the complete MRP plan, identify potential shortages, and take action. It highlights suggested orders, shortages and stock below the safety level, and has a light and a dark theme.
+- **Explainable Numbers**: Click a forecast demand or a scheduled receipt to see the forecasts, parent items and open orders behind it.
 - **Automated Material Request Generation**: Select suggested orders directly from the workbench to create Purchase-type Material Requests, grouped by supplier.
-- **Urgent Item Highlighting**: The system automatically flags orders that need immediate attention because their lead time extends into the past.
+- **Reorder Urgency**: Shows how long remains before each item must be ordered, and flags the orders that are already late because their lead time extends into the past.
 - **Cash Flow Projection**: Estimates future cash requirements by calculating the payable value of suggested orders, factoring in supplier payment terms and lead times.
 
+
+![The MRP Workbench](images/workbench_weeks.png)
 
 ## Under the Hood
 

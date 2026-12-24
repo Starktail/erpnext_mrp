@@ -1,7 +1,7 @@
 {
   "name": "erpnext-mrp-ui",
   "private": true,
-  "version": "0.10.1",
+  "version": "1.1.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host",
