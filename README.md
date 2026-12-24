@@ -6,7 +6,7 @@
 # MRP Tools for ERPNext
 
 **MRP (Material Requirements Planning) Tools for ERPNext**
-![demo screenshot](docs/images/workbench.png)
+![demo screenshot](docs/images/workbench_weeks.png)
 </div>
 
 
@@ -30,7 +30,7 @@ MIT
 - **Demand from Multiple Sources**: Consolidates demand from both firm Sales Orders and user-defined MRP Forecasts.
 - **Interactive MRP Workbench**: A modern, grid-based interface to visualize the complete MRP plan, identify potential shortages, and take action.
 - **Automated Material Request Generation**: Select suggested orders directly from the workbench to create Purchase-type Material Requests, grouped by supplier.
-- **Urgent Item Highlighting**: The system automatically flags orders that need immediate attention because their lead time extends into the past.
+- **Reorder Urgency**: Shows how long remains before each item must be ordered, and flags the orders that are already late because their lead time extends into the past.
 
 ### User documentation
 
@@ -78,20 +78,35 @@ To run unit tests:
 bench --site test_site run-tests --app erpnext_mrp --coverage
 ```
 
-To run UI/integration tests:
+UI tests are [Playwright](https://playwright.dev) end-to-end tests that drive the built frontend against a real site. They live in `e2e/`:
 
-The following depencies are required
+| Path | What it holds |
+| --- | --- |
+| `e2e/tests/` | The specs. `auth.setup.ts` logs in once and saves the session for the rest. |
+| `e2e/pages/` | Page objects, which hold the selectors of a screen. |
+| `e2e/media/` | The scripts that write the documentation screenshots and the showcase recording. |
+
+Install the runner and a browser once:
+
 ```shell
-sudo apt update
-# Dependencies for cypress: https://docs.cypress.io/guides/continuous-integration/introduction#UbuntuDebian
-sudo apt-get install libgtk2.0-0 libgtk-3-0 libgbm-dev libnotify-dev libgconf-2-4 libnss3 libxss1 libasound2 libxtst6 xauth xvfb
-
-sudo apt-get install chromium
+cd apps/erpnext_mrp
+yarn install --ignore-scripts
+npx playwright install --with-deps chromium
 ```
 
+The tests need a site with the app installed, built assets and the demo data:
+
 ```shell
-bench --site test_site run-ui-tests erpnext_mrp --headless --browser chromium
+bench build --app erpnext_mrp  # only after frontend changes
+bench --site test_site execute erpnext_mrp.demo.seed
+BASE_URL=http://test_site:8000 yarn test:e2e
 ```
+
+`BASE_URL` defaults to `http://test_site:8000`. The login defaults to `Administrator` / `admin` and is overridable with `FRAPPE_USER` and `FRAPPE_PASSWORD`.
+
+#### Demo data
+
+`erpnext_mrp.demo.seed` creates a small bike workshop (items, multi-level BOMs, stock, purchase and sales orders, forecasts) and runs MRP. It creates the data once; later calls only run MRP again. Use it on a development or test site only.
 
 #### Contributing
 
@@ -127,12 +142,28 @@ semgrep --config=/workspace/development/frappe-semgrep-rules/rules apps/erpnext_
 
 #### Updating Documentation
 
-For documentation, we use [vitepress](https://vitepress.dev/). You can run `yarn docs:dev` to preview the docs when applying changes
+For documentation, we use [vitepress](https://vitepress.dev/). You can run `yarn docs:dev` to preview the docs when applying changes.
+
+The screenshots in `docs/images` and the showcase recording in `docs/showcase` are generated from the demo data, with the same environment variables as the UI tests:
+
+```shell
+yarn docs:screenshots
+yarn docs:showcase
+```
+
+`yarn docs:showcase` writes `docs/showcase/erpnext_mrp_showcase.webm`. The `docs/showcase` folder is not tracked in git. To convert the recording to MP4, which is smaller and plays everywhere, use [ffmpeg](https://ffmpeg.org/):
+
+```shell
+cd docs/showcase
+ffmpeg -y -i erpnext_mrp_showcase.webm -c:v libx264 -crf 22 -preset slow -pix_fmt yuv420p -movflags +faststart erpnext_mrp_showcase.mp4
+```
+
+Both scripts blur the company name in the sidebar, see `e2e/media/privacy.ts`.
 
 #### CI
 
 This app can use GitHub Actions for CI. The following workflows are configured:
 
-- CI: Installs this app and runs unit tests on every push to `develop` branch.
+- CI: Installs this app, runs the unit tests, then seeds the demo data and runs the Playwright suite against the same bench. The Playwright HTML report is uploaded as a build artifact.
 - Linters: Runs [Frappe Semgrep Rules](https://github.com/frappe/semgrep-rules) and [pip-audit](https://pypi.org/project/pip-audit/) on every pull request, as well as [Semgrep](https://semgrep.dev/docs/getting-started/)
 

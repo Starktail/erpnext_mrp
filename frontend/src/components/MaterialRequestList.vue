@@ -1,71 +1,78 @@
 <template>
-  <div class="h-full flex flex-col">
-    <div class="mb-4 flex justify-between items-center shrink-0">
-      <div class="flex gap-2 items-center">
-        <Button @click="clearFilters">Clear Filters</Button>
-        <NDropdown
-          trigger="click"
-          :options="presetDropdownOptions"
-          @select="handlePresetDropdownSelect"
-        >
-          <span>
-            <Button
-              :class="activePresetName ? 'font-semibold text-blue-700' : ''"
-            >
-              {{ activePresetName ?? 'Filters ▾' }}
-            </Button>
-          </span>
-        </NDropdown>
-        <Button @click="rerunMrp" :disabled="mrpStatus === 'running'"
-          >Rerun MRP Calculations</Button
-        >
+  <div class="flex h-full flex-col">
+    <Teleport defer to="#header-badge">
+      <Badge v-if="mrpStatus === 'failed'" theme="red" size="lg">
+        <a href="/app/rq-job" target="_blank">{{ lastMrpRunTime }}</a>
+      </Badge>
+      <Badge
+        v-else
+        size="lg"
+        :theme="mrpStatus === 'running' ? 'blue' : 'gray'"
+        :class="{ 'animate-pulse': mrpStatus === 'running' }"
+      >
+        {{ lastMrpRunTime }}
+      </Badge>
+      <Badge
+        v-if="settingsChanged && mrpStatus !== 'running'"
+        theme="orange"
+        size="lg"
+        title="A setting on the Calculation Settings tab of MRP Settings changed after the last MRP run. The plan still reflects the old settings."
+      >
+        Settings changed: rerun MRP
+      </Badge>
+    </Teleport>
+    <Teleport defer to="#header-actions">
+      <Button
+        icon-left="refresh-cw"
+        :disabled="mrpStatus === 'running'"
+        @click="rerunMrp"
+      >
+        Rerun MRP
+      </Button>
+      <Button
+        variant="solid"
+        icon-left="plus"
+        :disabled="selectedRowKeys.length === 0"
+        @click="openCreateRequestDialog"
+      >
+        Create Material Request
+      </Button>
+    </Teleport>
+
+    <div class="flex shrink-0 flex-wrap items-center gap-2 px-4 py-3">
+      <div class="w-96">
         <Combobox
           :options="quantityFields"
           v-model="closed_column_field"
-          placeholder="Select a field"
+          placeholder="Select a measure"
         />
       </div>
-      <!-- Colour Legend -->
-      <div class="flex items-center gap-4">
-        <a
-          v-if="mrpStatus === 'failed'"
-          href="/app/rq-job"
-          target="_blank"
-          class="text-sm"
-          :class="mrpStatusClass"
-          >{{ lastMrpRunTime }}</a
-        >
-        <div v-else class="text-sm" :class="mrpStatusClass">
-          {{ lastMrpRunTime }}
-        </div>
-        <div
-          v-if="settingsChanged && mrpStatus !== 'running'"
-          class="text-sm text-amber-700"
-          title="A setting on the Calculation Settings tab of MRP Settings changed after the last MRP run. The plan still reflects the old settings."
-        >
-          Settings changed: rerun MRP
-        </div>
-        <div class="flex items-center gap-2 text-sm">
-          <div class="w-4 h-4 rounded" style="background-color: #ddeeff"></div>
-          <span class="text-gray-600">Suggested Order</span>
-        </div>
-        <div class="flex items-center gap-2 text-sm">
-          <div class="w-4 h-4 rounded" style="background-color: #fed7d7"></div>
-          <span class="text-gray-600">Shortage</span>
-        </div>
-        <div class="flex items-center gap-2 text-sm">
-          <div class="w-4 h-4 rounded" style="background-color: #fff2cc"></div>
-          <span class="text-gray-600">Below Safety Stock</span>
-        </div>
-        <Button
-          @click="openCreateRequestDialog"
-          :disabled="selectedRowKeys.length === 0"
-          >Create Material Request</Button
-        >
+      <NDropdown
+        trigger="click"
+        :options="presetDropdownOptions"
+        @select="handlePresetDropdownSelect"
+      >
+        <span>
+          <Button icon-left="filter" icon-right="chevron-down">
+            {{ activePresetName ?? 'Filters' }}
+          </Button>
+        </span>
+      </NDropdown>
+      <Button variant="ghost" @click="clearFilters">Clear filters</Button>
+      <div class="ml-auto flex items-center gap-4 text-sm text-ink-gray-6">
+        <span class="flex items-center gap-1.5">
+          <span class="legend-swatch suggested-order" />Suggested order
+        </span>
+        <span class="flex items-center gap-1.5">
+          <span class="legend-swatch shortage" />Shortage
+        </span>
+        <span class="flex items-center gap-1.5">
+          <span class="legend-swatch below-safety" />Below safety stock
+        </span>
       </div>
     </div>
 
-    <div class="w-full flex-grow">
+    <div class="min-h-0 flex-1 px-4 pb-3">
       <n-data-table
         ref="tableRef"
         remote
@@ -73,8 +80,7 @@
         :data="treeData"
         :row-key="rowKey"
         :loading="loadingRef"
-        :bordered="true"
-        :single-line="false"
+        :bordered="false"
         size="small"
         :pagination="paginationReactive"
         :checked-row-keys="selectedRowKeys"
@@ -90,8 +96,7 @@
         :scroll-x="scrollX"
         virtual-scroll
         flex-height
-        striped
-        class="h-full"
+        class="mrp-table h-full"
       />
     </div>
 
@@ -567,6 +572,7 @@ import {
 import { NDataTable, NInput, NInputNumber, NSpace, NDropdown } from 'naive-ui'
 import { useFilterPresets } from '../composables/useFilterPresets'
 import {
+  Badge,
   Button,
   Dialog,
   Combobox,
@@ -577,6 +583,9 @@ import {
   createDocumentResource,
 } from 'frappe-ui'
 import { formatCurrency as formatCurrencyUtil } from '../utils/numberFormat'
+import LucideCog from '~icons/lucide/cog'
+import LucideAlarmClock from '~icons/lucide/alarm-clock'
+import LucideTriangleAlert from '~icons/lucide/triangle-alert'
 
 const {
   presets,
@@ -898,6 +907,8 @@ const paginationReactive = reactive({
   showSizePicker: true,
   pageSizes: [10, 20, 50, 100],
   itemCount: 0,
+  prefix: ({ itemCount }) =>
+    `${itemCount} ${itemCount === 1 ? 'item' : 'items'}`,
 })
 
 const treeData = ref([])
@@ -1041,11 +1052,17 @@ const defaultTimeUnit = computed(
 
 const lastMrpRunTime = computed(() => {
   if (mrpStatus.value === 'running') return 'MRP Running…'
-  if (mrpStatus.value === 'failed') return 'Last MRP Run: Failed'
+  if (mrpStatus.value === 'failed') return 'Last run failed'
   if (lastMrpRun.value === undefined) return 'Loading...'
   if (!lastMrpRun.value) return 'MRP has not run yet.'
   const d = new Date(lastMrpRun.value)
-  return `Last MRP Run: ${d.toLocaleString()}`
+  const when = d.toLocaleString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  return `Last run ${when}`
 })
 
 const mrpStatusClass = computed(() => {
@@ -1213,12 +1230,16 @@ function getDateFromWeek(weekStr) {
   return d.toISOString().split('T')[0]
 }
 
-function getFormattedWeekHeader(weekKey) {
-  const [year, weekNum] = weekKey.split('-W').map(Number)
-  const mondayDateStr = getDateFromWeek(weekKey)
-  if (!mondayDateStr) return weekKey
-  const [y, m, d] = mondayDateStr.split('-')
-  return `CW ${weekNum} | ${d}-${m}-${y.slice(-2)}`
+function renderWeekHeader(weekKey) {
+  const weekNum = Number(weekKey.split('-W')[1])
+  const monday = new Date(getDateFromWeek(weekKey)).toLocaleDateString(
+    undefined,
+    { day: 'numeric', month: 'short', timeZone: 'UTC' },
+  )
+  return h('div', { class: 'week-header' }, [
+    h('div', { class: 'week-header__week' }, `CW ${weekNum}`),
+    h('div', { class: 'week-header__date' }, monday),
+  ])
 }
 
 function getWeekKeys() {
@@ -1322,7 +1343,7 @@ const columns = computed(() => {
             {
               href: `/app/item/${row.item_code}`,
               target: '_blank',
-              class: 'text-blue-600 hover:underline',
+              class: 'text-ink-gray-9 hover:underline',
             },
             row.item_code,
           )
@@ -1334,12 +1355,12 @@ const columns = computed(() => {
                 {
                   title: 'This is the Parent Item of this BOM',
                   style: {
-                    color: '#7f8c8d',
+                    color: 'var(--ink-gray-5)',
                     cursor: 'default',
                     fontSize: '13px',
                   },
                 },
-                '⚙',
+                h(LucideCog, { class: 'size-3.5' }),
               ),
             )
           }
@@ -1352,7 +1373,7 @@ const columns = computed(() => {
                     row,
                   )} Click to see the open orders to expedite.`,
                   style: {
-                    color: '#c0392b',
+                    color: 'var(--ink-red-3)',
                     cursor: 'pointer',
                     fontSize: '13px',
                   },
@@ -1361,7 +1382,7 @@ const columns = computed(() => {
                     openInboundDialog(row)
                   },
                 },
-                '⏰',
+                h(LucideAlarmClock, { class: 'size-3.5' }),
               ),
             )
           }
@@ -1378,12 +1399,12 @@ const columns = computed(() => {
                     2,
                   )})`,
                   style: {
-                    color: '#e67e22',
+                    color: 'var(--ink-amber-3)',
                     cursor: 'default',
                     fontSize: '13px',
                   },
                 },
-                '⚠',
+                h(LucideTriangleAlert, { class: 'size-3.5' }),
               ),
             )
           }
@@ -1394,7 +1415,7 @@ const columns = computed(() => {
               style: {
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: '4px',
+                gap: '6px',
               },
             },
             [link, ...badges],
@@ -1403,7 +1424,11 @@ const columns = computed(() => {
         const isSelected = row.measure_key === closed_column_field.value
         return h(
           'span',
-          { class: ['text-gray-600', isSelected ? 'font-bold' : ''] },
+          {
+            class: isSelected
+              ? 'font-medium text-ink-gray-9'
+              : 'text-ink-gray-6',
+          },
           row.item_code_display,
         )
       },
@@ -1621,15 +1646,9 @@ const columns = computed(() => {
 
   const weekCols = getWeekKeys().map((weekKey) => {
     return {
-      title: () => {
-        return h(
-          'div',
-          { class: 'rotated-header-naive' },
-          getFormattedWeekHeader(weekKey),
-        )
-      },
+      title: () => renderWeekHeader(weekKey),
       key: weekKey,
-      width: 60,
+      width: 72,
       ellipsis: {
         tooltip: true,
       },
@@ -1717,12 +1736,12 @@ const columns = computed(() => {
   const actionsCol = {
     title: 'Actions',
     key: 'actions',
-    width: 120,
+    width: 150,
     render: (row) => {
       if (row.type === 'HEADER') {
         return h(
           Button,
-          { size: 'sm', onClick: () => handleOpenDialog() },
+          { size: 'sm', variant: 'ghost', onClick: () => handleOpenDialog() },
           { default: () => 'Planning Detail' },
         )
       }
@@ -2433,62 +2452,105 @@ async function confirmCreateMaterialRequest() {
 </script>
 
 <style>
-.bom-clip {
-  font-size: 11px;
-  line-height: 1.2;
+/* Espresso tokens for Naive UI's table, so it follows the light and dark theme. */
+.mrp-table {
+  --n-font-size: 13px !important;
+  --n-border-color: var(--outline-gray-1) !important;
+  --n-merged-border-color: var(--outline-gray-1) !important;
+  --n-th-color: var(--surface-gray-2) !important;
+  --n-merged-th-color: var(--surface-gray-2) !important;
+  --n-th-color-hover: var(--surface-gray-3) !important;
+  --n-merged-th-color-hover: var(--surface-gray-3) !important;
+  --n-th-color-sorting: var(--surface-gray-2) !important;
+  --n-merged-th-color-sorting: var(--surface-gray-2) !important;
+  --n-td-color: var(--surface-white) !important;
+  --n-merged-td-color: var(--surface-white) !important;
+  --n-td-color-hover: var(--surface-gray-1) !important;
+  --n-merged-td-color-hover: var(--surface-gray-1) !important;
+  --n-td-color-sorting: var(--surface-white) !important;
+  --n-merged-td-color-sorting: var(--surface-white) !important;
+  --n-th-text-color: var(--ink-gray-5) !important;
+  --n-td-text-color: var(--ink-gray-8) !important;
+  --n-th-font-weight: 400 !important;
+  --n-th-icon-color: var(--ink-gray-4) !important;
+  --n-th-icon-color-active: var(--ink-gray-9) !important;
 }
 
-.rotated-header-naive {
-  transform: rotate(-90deg);
-  white-space: nowrap;
-  width: 30px;
-  height: 120px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-left: -5px;
-}
-
-.n-data-table-th {
+.mrp-table .n-data-table-th {
   vertical-align: bottom !important;
+  border-bottom: none !important;
 }
 
-/* Fix table header height for rotation */
-.n-data-table-thead {
-  height: 140px;
+.mrp-table .n-data-table-th:first-child {
+  border-radius: 8px 0 0 8px;
 }
 
-/* Fix for Naive UI tree table ellipsis wrapping causing double height and offset */
-.n-data-table-td {
+.mrp-table .n-data-table-th:last-child {
+  border-radius: 0 8px 8px 0;
+}
+
+/* Naive UI's tree table ellipsis otherwise wraps to a double-height row. */
+.mrp-table .n-data-table-td {
+  white-space: nowrap;
+  padding: 6px 8px !important;
+}
+
+.mrp-table .week-column {
+  font-variant-numeric: tabular-nums;
+}
+
+.week-header {
+  line-height: 1.3;
+  text-align: right;
+}
+
+.week-header__week {
+  color: var(--ink-gray-8);
+  font-weight: 500;
+}
+
+.week-header__date {
+  font-size: 12px;
   white-space: nowrap;
 }
 
-/* Reduce whitespace */
-.n-data-table-td {
-  padding: 4px !important;
+.legend-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+}
+
+.suggested-order {
+  background-color: var(--surface-blue-2) !important;
+}
+
+.shortage {
+  background-color: var(--surface-red-2) !important;
+}
+
+.below-safety {
+  background-color: var(--surface-amber-2) !important;
+}
+
+/* Tinted week cells read as chips instead of one solid band. */
+.mrp-table td.suggested-order,
+.mrp-table td.shortage,
+.mrp-table td.below-safety {
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px var(--surface-white);
+  color: var(--ink-gray-9);
+  font-weight: 500;
 }
 </style>
 
 <style scoped>
-/* Cell Coloring Rules */
-:deep(.suggested-order) {
-  background-color: #ddeeff !important;
-}
-:deep(.shortage) {
-  background-color: #fed7d7 !important;
-}
-:deep(.below-safety) {
-  background-color: #fff2cc !important;
-}
-
 /* Header vs Detail Row Styling */
 :deep(.row-header .item-code-column) {
-  font-weight: 600;
+  font-weight: 500;
 }
 :deep(.row-detail .item-code-column) {
   padding-left: 24px !important;
 }
-
 /* Label at top, icons at bottom for sortable/filterable headers */
 :deep(.n-data-table-th--filterable),
 :deep(.n-data-table-th--sortable) {
@@ -2554,11 +2616,9 @@ async function confirmCreateMaterialRequest() {
 }
 
 /* Active Filter Icon Indication */
-:deep(.n-data-table-filter--active) {
-  color: #18a058 !important; /* Naive UI success color (green) */
-}
+:deep(.n-data-table-filter--active),
 :deep(.n-data-table-filter--active .n-base-icon) {
-  color: #18a058 !important;
+  color: var(--ink-blue-3) !important;
 }
 
 /* Table header should also be greyed out behind dialog modals */
